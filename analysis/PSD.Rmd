@@ -1,0 +1,256 @@
+---
+title: "PSD"
+author: "123450014_Romauli Oktavia Silaban"
+date: "2026-11-19"
+output: html_document
+---
+
+```{r}
+library(sp)
+library(spgwr)
+library(spdep)
+library(lmtest)
+library(nortest)
+library(car)
+library(sf)
+library(ggplot2)
+```
+```{r}
+df <- read.csv("C:/Users/User/Downloads/data_gabungan_gwr_2025.csv")
+df$produktivitas <- df$produksi_padi / df$luas_panen
+
+formula_model <- produktivitas ~ curah_hujan + luas_panen
+alpha <- 0.05
+
+vars_deskriptif <- df[, c("produktivitas", "curah_hujan", "luas_panen", "produksi_padi")]
+tabel_deskriptif <- data.frame(
+  N = sapply(vars_deskriptif, length),
+  Minimum = sapply(vars_deskriptif, min),
+  Maksimum = sapply(vars_deskriptif, max),
+  Rata_rata = sapply(vars_deskriptif, mean),
+  Simpangan_Baku = sapply(vars_deskriptif, sd)
+)
+cat("\n=== 1. STATISTIK DESKRIPTIF ===\n")
+print(round(tabel_deskriptif, 4))
+
+# Korelasi Spearman 
+uji_spearman <- cor.test(df$curah_hujan, df$produktivitas, method = "spearman", exact = FALSE)
+cat("\nKorelasi Spearman (Curah Hujan vs Produktivitas): rho =",
+    round(uji_spearman$estimate, 4), ", p-value =", round(uji_spearman$p.value, 4), "\n")
+```
+```{r}
+cat("\n=== 2. REGRESI OLS DAN UJI ASUMSI KLASIK ===\n")
+ols_model <- lm(formula_model, data = df)
+print(summary(ols_model))
+
+# a. Uji multikolinearitas
+if (length(attr(terms(formula_model), "term.labels")) > 1) {
+  cat("\nNilai VIF:\n")
+  print(vif(ols_model))
+}
+
+# b. Uji normalitas galat Anderson-Darling 
+cat("\nUji Normalitas Anderson-Darling:\n")
+print(ad.test(residuals(ols_model)))
+
+# c. Uji heteroskedastisitas / heterogenitas spasial Breusch-Pagan 
+cat("\nUji Breusch-Pagan:\n")
+print(bptest(ols_model))
+```
+```{r}
+cat("\n=== 3. UJI EFEK SPASIAL (MORAN'S I & LISA) ===\n")
+coords <- as.matrix(df[, c("lon", "lat")])
+dist_mat <- as.matrix(dist(coords))
+W_inv <- ifelse(dist_mat > 0, 1 / dist_mat, 0)
+listw_obj <- mat2listw(W_inv, style = "W")
+
+# Uji independensi galat OLS dan Global Moran's I tiap variabel
+cat("\nMoran's I Residual OLS:\n")
+print(lm.morantest(ols_model, listw_obj))
+
+cat("\nGlobal Moran's I Produktivitas Padi (Y):\n")
+print(moran.test(df$produktivitas, listw_obj))
+
+cat("\nGlobal Moran's I Curah Hujan (X):\n")
+print(moran.test(df$curah_hujan, listw_obj))
+
+cat("\nGlobal Moran's I Luas Panen (Variabel Pendukung):\n")
+print(moran.test(df$luas_panen, listw_obj))
+
+# Local Moran's I (LISA) untuk Produktivitas Padi
+lisa_res <- localmoran(df$produktivitas, listw_obj)
+z_y <- scale(df$produktivitas)[, 1]
+lag_z_y <- lag.listw(listw_obj, z_y)
+
+df$klaster_lisa <- ifelse(z_y >= 0 & lag_z_y >= 0, "HH (High-High)",
+                   ifelse(z_y < 0 & lag_z_y < 0, "LL (Low-Low)",
+                   ifelse(z_y >= 0 & lag_z_y < 0, "HL (High-Low)", "LH (Low-High)")))
+
+# Bivariate Moran's I & Bivariate LISA
+z_x <- scale(df$curah_hujan)[, 1]
+biv_moran_stat <- sum(z_x * lag_z_y) / nrow(df)
+cat("\nIndeks Bivariate Moran's I (Curah Hujan vs Produktivitas):", round(biv_moran_stat, 4), "\n")
+
+df$klaster_biv_lisa <- ifelse(z_x >= 0 & lag_z_y >= 0, "HH (High-High)",
+                       ifelse(z_x < 0 & lag_z_y < 0, "LL (Low-Low)",
+                       ifelse(z_x >= 0 & lag_z_y < 0, "HL (High-Low)", "LH (Low-High)")))
+```
+```{r}
+cat("\n=== 4 & 5. BANDWIDTH CV DAN ESTIMASI GWR FIXED GAUSSIAN ===\n")
+bw_cv <- gwr.sel(formula_model, data = df, coords = coords, gweight = gwr.Gauss, adapt = FALSE)
+cat("Bandwidth Optimal (CV):", bw_cv, "\n")
+
+# matriks pembobot spasial Fixed Gaussian
+W_gaussian <- exp(-0.5 * (dist_mat / bw_cv)^2)
+rownames(W_gaussian) <- df$kab_kota
+colnames(W_gaussian) <- df$kab_kota
+
+cat("\n=== MATRIKS PEMBOBOT FIXED GAUSSIAN (5 WILAYAH PERTAMA) ===\n")
+print(round(W_gaussian[1:5, 1:5], 4))
+
+# Estimasi parameter lokal WLS menggunakan fungsi kernel gwr.Gauss
+gwr_model <- gwr(
+  formula_model,
+  data = df,
+  coords = coords,
+  bandwidth = bw_cv,
+  gweight = gwr.Gauss,
+  hatmatrix = TRUE
+)
+print(gwr_model)
+
+sdf <- as.data.frame(gwr_model$SDF)
+param_cols <- c("(Intercept)", attr(terms(formula_model), "term.labels"))
+param_cols_clean <- make.names(param_cols)
+
+sebaran_koef <- data.frame(
+  Variabel = param_cols,
+  Min = sapply(sdf[, param_cols_clean, drop = FALSE], min),
+  Median = sapply(sdf[, param_cols_clean, drop = FALSE], median),
+  Max = sapply(sdf[, param_cols_clean, drop = FALSE], max)
+)
+cat("\nSebaran Estimasi Parameter GWR (Fixed Gaussian):\n")
+print(round(sebaran_koef, 6))
+```
+
+```{r}
+cat("\n=== 6. UJI KESESUAIAN MODEL (GOF) ===\n")
+print(BFC02.gwr.test(gwr_model))
+print(LMZ.F1GWR.test(gwr_model))
+```
+```{r}
+cat("\n=== 7 & 8. UJI-T LOKAL DAN PENGELOMPOKAN WILAYAH ===\n")
+edf <- gwr_model$results$edf
+
+df$t_curah_hujan <- sdf$curah_hujan / sdf$curah_hujan_se
+df$p_curah_hujan <- 2 * (1 - pt(abs(df$t_curah_hujan), df = edf))
+
+if ("luas_panen" %in% names(sdf)) {
+  df$t_luas_panen <- sdf$luas_panen / sdf$luas_panen_se
+  df$p_luas_panen <- 2 * (1 - pt(abs(df$t_luas_panen), df = edf))
+  
+  df$kelompok_gwr <- ifelse(df$p_curah_hujan < alpha & df$p_luas_panen < alpha, "X1 dan X2 Signifikan",
+                     ifelse(df$p_curah_hujan < alpha, "Curah Hujan Signifikan",
+                     ifelse(df$p_luas_panen < alpha, "Luas Panen Signifikan", "Tidak Signifikan")))
+  
+  sig_x1 <- df$p_curah_hujan < alpha
+  sig_x2 <- df$p_luas_panen < alpha
+  
+  df$kelompok_wilayah <- ifelse(sig_x1 & sig_x2, "X1 (Curah Hujan) dan X2 (Luas Panen) Signifikan",
+                         ifelse(sig_x1, "Hanya X1 (Curah Hujan) Signifikan",
+                         ifelse(sig_x2, "Hanya X2 (Luas Panen) Signifikan",
+                                "X1 dan X2 Tidak Signifikan")))
+} else {
+  df$kelompok_gwr <- ifelse(df$p_curah_hujan < alpha, "Curah Hujan Signifikan", "Tidak Signifikan")
+  df$kelompok_wilayah <- ifelse(df$p_curah_hujan < alpha, "Hanya X1 (Curah Hujan) Signifikan", "X1 dan X2 Tidak Signifikan")
+}
+
+print(df[, c("kab_kota", "klaster_lisa", "klaster_biv_lisa", "t_curah_hujan", "p_curah_hujan", "kelompok_gwr")])
+
+# Susun tabel rekapitulasi kelompok wilayah 
+kategori_kelompok <- c(
+  "Hanya X1 (Curah Hujan) Signifikan",
+  "Hanya X2 (Luas Panen) Signifikan",
+  "X1 (Curah Hujan) dan X2 (Luas Panen) Signifikan",
+  "X1 dan X2 Tidak Signifikan"
+)
+
+tabel_kelompok <- data.frame(
+  No = seq_along(kategori_kelompok),
+  Variabel_Signifikan = kategori_kelompok,
+  Jumlah_Wilayah = sapply(kategori_kelompok, function(k) sum(df$kelompok_wilayah == k)),
+  Daftar_Kabupaten_Kota = sapply(kategori_kelompok, function(k) {
+    wilayah <- df$kab_kota[df$kelompok_wilayah == k]
+    if (length(wilayah) == 0) "-" else paste(wilayah, collapse = ", ")
+  }),
+  row.names = NULL
+)
+
+cat("\n=== TABEL PENGELOMPOKAN WILAYAH BERDASARKAN SIGNIFIKANSI GWR ===\n")
+print(tabel_kelompok)
+```
+```{r}
+cat("\n=== 9. PERBANDINGAN MODEL OLS DAN GWR ===\n")
+sst <- sum((df$produktivitas - mean(df$produktivitas))^2)
+r2_gwr <- 1 - (gwr_model$results$rss / sst)
+
+tabel_perbandingan <- data.frame(
+  Model = c("Regresi OLS", "Geographically Weighted Regression (GWR)"),
+  AIC = c(AIC(ols_model), gwr_model$results$AICh),
+  R2 = c(summary(ols_model)$r.squared, r2_gwr),
+  SSE = c(sum(residuals(ols_model)^2), gwr_model$results$rss)
+)
+print(tabel_perbandingan)
+```
+```{r}
+# A. Peta langsung dari koordinat CSV
+p1 <- ggplot(df, aes(x = lon, y = lat, color = produktivitas, label = kab_kota)) +
+  geom_point(size = 4) +
+  scale_color_distiller(palette = "YlGn", direction = 1) +
+  geom_text(vjust = -0.8, size = 2.8, show.legend = FALSE) +
+  labs(title = "Sebaran Produktivitas Padi (Ton GKG/Ha)", x = "Longitude", y = "Latitude") +
+  theme_minimal()
+print(p1)
+
+p2 <- ggplot(df, aes(x = lon, y = lat, color = klaster_biv_lisa, label = kab_kota)) +
+  geom_point(size = 4) +
+  geom_text(vjust = -0.8, size = 2.8, show.legend = FALSE) +
+  labs(title = "Peta Klaster Bivariate LISA (Curah Hujan vs Produktivitas)", x = "Longitude", y = "Latitude") +
+  theme_minimal()
+print(p2)
+
+p_kelompok <- ggplot(df, aes(x = lon, y = lat, color = kelompok_wilayah, label = kab_kota)) +
+  geom_point(size = 4.5) +
+  geom_text(vjust = -0.8, size = 2.8, show.legend = FALSE) +
+  labs(
+    title = "Peta Kelompok Wilayah Sumatera Barat Berdasarkan Faktor Signifikan GWR",
+    x = "Longitude",
+    y = "Latitude",
+    color = "Kelompok Signifikansi"
+  ) +
+  theme_minimal()
+print(p_kelompok)
+
+# B. Blok peta poligon
+if (file.exists("sumbar_kabkota.shp")) {
+  shp_sumbar <- st_read("sumbar_kabkota.shp", quiet = TRUE)
+  peta_gabungan <- merge(shp_sumbar, df, by.x = "KDPKAB", by.y = "kode", all.x = TRUE)
+  
+  p_shp <- ggplot(data = peta_gabungan) +
+    geom_sf(aes(fill = produktivitas), color = "black", linewidth = 0.3) +
+    scale_fill_distiller(palette = "YlGn", direction = 1, name = "Ton GKG/Ha") +
+    labs(title = "Peta Produktivitas Padi Provinsi Sumatera Barat Tahun 2025") +
+    theme_minimal()
+  print(p_shp)
+  
+  p_kelompok_shp <- ggplot(data = peta_gabungan) +
+    geom_sf(aes(fill = kelompok_wilayah), color = "black", linewidth = 0.3) +
+    labs(
+      title = "Peta Kelompok Kabupaten/Kota Sumatera Barat (Signifikansi GWR)",
+      fill = "Kelompok Signifikansi"
+    ) +
+    theme_minimal()
+  print(p_kelompok_shp)
+}
+```
+
